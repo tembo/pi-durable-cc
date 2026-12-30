@@ -206,16 +206,21 @@ describe('prompt cache', () => {
 				})
 			);
 		}
-		for (const [index, own] of setups.entries()) {
-			const other = setups[1 - index]!;
-			const sent = requests.filter((request) => cached(request)[0]?.includes(`one in ${own.shell}`));
+		const [bash, zsh] = setups.map(({ shell }) =>
+			requests.filter((request) => cached(request)[0]?.includes(`one in ${shell}`))
+		) as [ApiRequest[], ApiRequest[]];
+		// How Claude Code names a shell depends on the machine, so a restart is compared with the request before it.
+		const shells = (request: ApiRequest) => JSON.stringify(request).match(/Shell: [^\\]+/g);
+		expect(shells(bash[0]!)).not.toEqual(shells(zsh[0]!));
+		for (const [sent, own, other] of [
+			[bash, setups[0]!, setups[1]!],
+			[zsh, setups[1]!, setups[0]!],
+		] as const) {
 			expect(sent).toHaveLength(3);
 			for (const request of sent) {
-				const body = JSON.stringify(request);
-				expect(body).toContain(own.project);
-				expect(body).toContain(`Shell: ${own.shell}`);
-				expect(body).not.toContain(other.project);
-				expect(body).not.toContain(`Shell: ${other.shell}`);
+				expect(JSON.stringify(request)).toContain(own.project);
+				expect(JSON.stringify(request)).not.toContain(other.project);
+				expect(shells(request)).toEqual(shells(sent[0]!));
 			}
 			expectEachToExtendTheLast(sent);
 		}
