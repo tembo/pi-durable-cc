@@ -159,23 +159,19 @@ export function toSessionMessages(
 type Note = ImportAttachment['attachment'];
 type ToolResultBlock = Extract<ContentBlock, { type: 'tool_result' }>;
 
-/** The notes Claude Code last wrote about its environment and model, by working directory and model. */
+/**
+ * The notes Claude Code last wrote about its environment and model, by a fingerprint of everything a process was set up
+ * with. They name directories and the shell, so only a process with the same setup, whose notes say the same, gets them.
+ */
 const learnedNotes = new Map<string, Note[]>();
-
-function notesKey(cwd: string, modelId: string) {
-	return JSON.stringify([cwd, modelId]);
-}
+const MAX_LEARNED_SETUPS = 500;
 
 /**
  * Remember the notes Claude Code wrote into a session. It repeats any note that differs from what it would write now,
  * so they are copied from it rather than made up here. Returns whether the session had them.
  */
-export async function learnNotes(params: {
-	configDir: string;
-	cwd: string;
-	modelId: string;
-}): Promise<boolean> {
-	const projects = join(params.configDir, 'projects');
+export async function learnNotes(configDir: string, setup: string): Promise<boolean> {
+	const projects = join(configDir, 'projects');
 	const files = (await readdir(projects, { recursive: true })).filter((file) =>
 		file.endsWith('.jsonl')
 	);
@@ -194,7 +190,10 @@ export async function learnNotes(params: {
 	const environment = latest.get('environment');
 	const model = latest.get('model');
 	if (!environment || !model) return false;
-	learnedNotes.set(notesKey(params.cwd, params.modelId), [environment, model]);
+	learnedNotes.delete(setup);
+	learnedNotes.set(setup, [environment, model]);
+	const [oldest] = learnedNotes.keys();
+	if (oldest !== undefined && learnedNotes.size > MAX_LEARNED_SETUPS) learnedNotes.delete(oldest);
 	return true;
 }
 
@@ -260,6 +259,8 @@ export function importHistory(params: {
 	configDir: string;
 	cwd: string;
 	modelId: string;
+	/** Fingerprint of the process's setup; without one it gets no notes, and Claude Code writes them anew. */
+	setup: string | undefined;
 }): string {
 	const session = createSession({
 		projectPath: params.cwd,
@@ -268,7 +269,7 @@ export function importHistory(params: {
 		model: params.modelId,
 	});
 	const converted = toSessionMessages(params.messages);
-	const notes = learnedNotes.get(notesKey(params.cwd, params.modelId));
+	const notes = params.setup === undefined ? undefined : learnedNotes.get(params.setup);
 	// importMessages also repairs tool_use/tool_result pairing, so a turn cut off mid-tool still resumes.
 	session.importMessages(converted, {
 		attachments: notes ? placeNotes(params.messages, converted, notes) : [],

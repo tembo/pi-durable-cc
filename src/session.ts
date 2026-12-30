@@ -21,6 +21,7 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import {
 	type ConversationMessage,
 	digestMessage,
+	digestPlainData,
 	type Request,
 } from './context.js';
 import { AssistantBuilder, failedMessage, type StreamEvent } from './convert.js';
@@ -143,6 +144,8 @@ export class ClaudeCodeSession {
 	#closed: Promise<void> | undefined;
 	#pump: Promise<void> | undefined;
 	#process: ChildProcess | undefined;
+	/** Fingerprint of what this process was set up with, which its notes are remembered under. */
+	#setup: string | undefined;
 	#learned = Promise.resolve(false);
 
 	private constructor(
@@ -187,24 +190,31 @@ export class ClaudeCodeSession {
 			mkdir(cwd, { recursive: true }),
 		]);
 		const session = new ClaudeCodeSession(model, settings, root, request.setupDigest);
+		const sharedEnv = {
+			env: params.env,
+			inheritEnv: settings.inheritEnv,
+			clientApp: settings.clientApp,
+		};
+		// All that can shape Claude Code's notes. The credential and private directories can't, and differ every time.
+		const setup = digestPlainData({
+			cwd,
+			model: model.id,
+			executable: settings.executable,
+			queryOptions: settings.queryOptions,
+			env: claudeCodeEnv({ ...sharedEnv, configDir: '', home: '' }),
+		});
+		session.#setup = setup;
 		try {
 			const resume =
 				history.length > 0
-					? importHistory({ messages: history, configDir, cwd, modelId: model.id })
+					? importHistory({ messages: history, configDir, cwd, modelId: model.id, setup })
 					: undefined;
 			session.synced.push(...history.map(digestMessage));
 			session.#start({
 				request,
 				resume,
 				cwd,
-				env: claudeCodeEnv({
-					credential: params.credential,
-					configDir,
-					home,
-					env: params.env,
-					inheritEnv: settings.inheritEnv,
-					clientApp: settings.clientApp,
-				}),
+				env: claudeCodeEnv({ ...sharedEnv, credential: params.credential, configDir, home }),
 				reasoning: params.reasoning,
 			});
 		} catch (error) {
@@ -374,17 +384,14 @@ export class ClaudeCodeSession {
 		}
 	}
 
-	/** Remember this session's notes for the next conversation that resumes, once Claude Code has written them. */
+	/** Remember this session's notes for the next resume with the same setup, once Claude Code has written them. */
 	#learnNotes() {
-		this.#learned = this.#learned.then(
-			(learned) =>
-				learned ||
-				learnNotes({
-					configDir: join(this.root, CONFIG_DIR),
-					cwd: workDir(this.settings),
-					modelId: this.model.id,
-				}).catch(() => false)
-		);
+		const setup = this.#setup;
+		if (setup !== undefined) {
+			this.#learned = this.#learned.then(
+				(learned) => learned || learnNotes(join(this.root, CONFIG_DIR), setup).catch(() => false)
+			);
+		}
 		return this.#learned;
 	}
 

@@ -1,12 +1,16 @@
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AssistantMessage, Message, ToolCall } from '@earendil-works/pi-ai';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { claudeCodeApi, claudeCodeModels } from '../../src/index.js';
+import {
+	type ClaudeCodeApiOptions,
+	claudeCodeApi,
+	claudeCodeModels,
+} from '../../src/index.js';
 
 // The real Claude Code against a local stand-in for the Messages API: what it sends decides what the prompt cache hits.
 
@@ -23,7 +27,7 @@ let directory: string;
 let server: Server;
 let requests: ApiRequest[];
 let answers: Answer[];
-let conversation: Message[];
+let mainConversation: Message[];
 
 function events(answer: Answer, id: string) {
 	const block =
@@ -58,7 +62,7 @@ beforeEach(async () => {
 	directory = await mkdtemp(join(tmpdir(), 'pdcc-test-'));
 	requests = [];
 	answers = [];
-	conversation = [
+	mainConversation = [
 		{
 			role: 'system',
 			content: 'You are a test.',
@@ -88,16 +92,22 @@ afterEach(async () => {
 	await rm(directory, { recursive: true, force: true });
 });
 
-function start() {
+function start({ env, queryOptions }: ClaudeCodeApiOptions = {}) {
 	const { port } = server.address() as AddressInfo;
 	return claudeCodeApi({
 		tmpDir: directory,
-		env: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}` },
+		env: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ...env },
+		queryOptions,
 	});
 }
 
 /** One user turn with its tool calls answered; the second tool call of a conversation fails. */
-async function turn(api: ReturnType<typeof start>, text: string, timestamp = Date.now()) {
+async function turn(
+	api: ReturnType<typeof start>,
+	text: string,
+	timestamp = Date.now(),
+	conversation = mainConversation
+) {
 	conversation.push({ role: 'user', content: [{ type: 'text', text }], timestamp });
 	let answer: AssistantMessage;
 	do {
@@ -175,5 +185,52 @@ describe('prompt cache', () => {
 		await api.close();
 		expect(requests).toHaveLength(4);
 		expectEachToExtendTheLast(requests);
+	}, 30_000);
+
+	it("keeps another conversation's directories and shell out when both restart at once", async () => {
+		const setups = ['bash', 'zsh'].map((shell) => ({
+			shell,
+			project: join(directory, `${shell}-project`),
+			conversation: [...mainConversation],
+		}));
+		await Promise.all(setups.map(({ project }) => mkdir(project)));
+		for (const text of ['one', 'two', 'three']) {
+			await Promise.all(
+				setups.map(async ({ shell, project, conversation }) => {
+					const api = start({
+						env: { SHELL: `/bin/${shell}` },
+						queryOptions: { additionalDirectories: [project] },
+					});
+					await turn(api, `${text} in ${shell}`, Date.now(), conversation);
+					await api.close();
+				})
+			);
+		}
+		for (const [index, own] of setups.entries()) {
+			const other = setups[1 - index]!;
+			const sent = requests.filter((request) => cached(request)[0]?.includes(`one in ${own.shell}`));
+			expect(sent).toHaveLength(3);
+			for (const request of sent) {
+				const body = JSON.stringify(request);
+				expect(body).toContain(own.project);
+				expect(body).toContain(`Shell: ${own.shell}`);
+				expect(body).not.toContain(other.project);
+				expect(body).not.toContain(`Shell: ${other.shell}`);
+			}
+			expectEachToExtendTheLast(sent);
+		}
+	}, 30_000);
+
+	it('copies no notes when two setups cannot be told apart', async () => {
+		for (const [text, name] of [['one', 'first'], ['two', 'second']] as const) {
+			const project = join(directory, name);
+			await mkdir(project);
+			const api = start({
+				queryOptions: { additionalDirectories: [project], stderr: () => undefined },
+			});
+			await turn(api, text);
+			await api.close();
+		}
+		expect(JSON.stringify(requests.at(-1))).not.toContain(join(directory, 'first'));
 	}, 30_000);
 });
