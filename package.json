@@ -1,6 +1,6 @@
 {
 	"name": "@tembo-io/pi-durable-cc",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Claude Code as a model API for pi-durable: run Pi's durable harness on Claude models through the official Claude Code binary.",
 	"keywords": [
 		"pi",

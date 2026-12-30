@@ -51,9 +51,13 @@ describe('toSessionMessages', () => {
 			{ type: 'tool_use', id: 'toolu_b', name: 'mcp__pi__lookup', input: { name: 'b' } },
 		]);
 		expect(messages[2]?.content).toEqual([
-			{ type: 'tool_result', tool_use_id: 'toolu_a', content: '1' },
+			{ type: 'tool_result', tool_use_id: 'toolu_a', content: [{ type: 'text', text: '1' }] },
 			// The API rejects empty results, so an empty one gets a note instead.
-			{ type: 'tool_result', tool_use_id: 'toolu_b', content: '(lookup completed with no output)' },
+			{
+				type: 'tool_result',
+				tool_use_id: 'toolu_b',
+				content: [{ type: 'text', text: '(lookup completed with no output)' }],
+			},
 		]);
 		expect(messages[3]?.content).toEqual([{ type: 'text', text: 'also c' }]);
 	});
@@ -85,7 +89,7 @@ describe('toSessionMessages', () => {
 			{ type: 'tool_use', id: 'call_1_x', name: 'mcp__pi__lookup', input: {} },
 		]);
 		expect(messages[3]?.content).toEqual([
-			{ type: 'tool_result', tool_use_id: claudeToolId('call:1|x'), content: 'done' },
+			{ type: 'tool_result', tool_use_id: claudeToolId('call:1|x'), content: [{ type: 'text', text: 'done' }] },
 		]);
 	});
 

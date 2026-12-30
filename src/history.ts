@@ -1,4 +1,5 @@
 import type {
+	AssistantMessage,
 	ImageContent,
 	TextContent,
 	ToolResultMessage,
@@ -7,8 +8,11 @@ import type {
 import {
 	type ContentBlock,
 	createSession,
+	type ImportAttachment,
 	type Message as SessionMessage,
 } from 'cc-session-io';
+import { readdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { ConversationMessage } from './context.js';
 import { TOOL_NAME_PREFIX } from './mcp-server.js';
 import { CLAUDE_CODE_API } from './models.js';
@@ -40,25 +44,29 @@ export function userBlocks(
 	return blocks;
 }
 
-/** A tool result as Claude Code stores it: text when it is only text, blocks when it carries an image. */
-export function toolResultContent(
-	message: ToolResultMessage
-): string | UserBlock[] {
+/** A tool result as Claude Code stores it: one text block when it is only text, every block when it carries an image. */
+export function toolResultContent(message: ToolResultMessage): UserBlock[] {
 	const blocks = userBlocks(message.content);
 	if (blocks.length === 0) {
 		// Claude Code never sends an empty result, and the API rejects an empty one marked as an error.
-		return message.isError
+		const text = message.isError
 			? 'The tool failed with no output.'
 			: `(${message.toolName} completed with no output)`;
+		return [{ type: 'text', text }];
 	}
 	return blocks.every((block) => block.type === 'text')
-		? blocks.map((block) => (block as { text: string }).text).join('\n')
+		? [{ type: 'text', text: blocks.map((block) => block.text).join('\n') }]
 		: blocks;
 }
 
 function userMessage(message: UserMessage): SessionMessage {
 	const blocks = userBlocks(message.content);
 	return { role: 'user', content: blocks.length > 0 ? blocks : '[empty]' };
+}
+
+/** Whether an answer says anything to the user, beyond thinking and tool calls. */
+export function hasVisibleText(message: AssistantMessage) {
+	return message.content.some((block) => block.type === 'text' && block.text.trim() !== '');
 }
 
 /**
@@ -132,6 +140,10 @@ export function toSessionMessages(
 				});
 			}
 		}
+		// Claude Code merges the user messages around an answer without text, so such an answer gets the text it uses itself.
+		if (message.stopReason === 'stop' && !hasVisibleText(message)) {
+			blocks.push({ type: 'text', text: 'No response requested.' });
+		}
 		// A turn aborted before anything streamed has no content; leaving it out keeps the replayed prefix unchanged.
 		if (blocks.length === 0) continue;
 		// Calls that never got a result are stubbed by the pairing repair on import.
@@ -142,6 +154,104 @@ export function toSessionMessages(
 	}
 	flush();
 	return converted;
+}
+
+type Note = ImportAttachment['attachment'];
+type ToolResultBlock = Extract<ContentBlock, { type: 'tool_result' }>;
+
+/** The notes Claude Code last wrote about its environment and model, by working directory and model. */
+const learnedNotes = new Map<string, Note[]>();
+
+function notesKey(cwd: string, modelId: string) {
+	return JSON.stringify([cwd, modelId]);
+}
+
+/**
+ * Remember the notes Claude Code wrote into a session. It repeats any note that differs from what it would write now,
+ * so they are copied from it rather than made up here. Returns whether the session had them.
+ */
+export async function learnNotes(params: {
+	configDir: string;
+	cwd: string;
+	modelId: string;
+}): Promise<boolean> {
+	const projects = join(params.configDir, 'projects');
+	const files = (await readdir(projects, { recursive: true })).filter((file) =>
+		file.endsWith('.jsonl')
+	);
+	const latest = new Map<string, Note>();
+	for (const file of files) {
+		for (const line of (await readFile(join(projects, file), 'utf8')).split('\n')) {
+			if (!line.includes('"type":"attachment"')) continue;
+			try {
+				const { type, attachment } = JSON.parse(line) as { type: string; attachment?: Note };
+				if (type === 'attachment' && attachment) latest.set(attachment.type, attachment);
+			} catch {
+				// Still being written.
+			}
+		}
+	}
+	const environment = latest.get('environment');
+	const model = latest.get('model');
+	if (!environment || !model) return false;
+	learnedNotes.set(notesKey(params.cwd, params.modelId), [environment, model]);
+	return true;
+}
+
+function localDate(timestamp: number) {
+	const date = new Date(timestamp);
+	const pad = (value: number) => String(value).padStart(2, '0');
+	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function isPrompt(message: SessionMessage | undefined) {
+	return (
+		message?.role === 'user' &&
+		(typeof message.content === 'string' ||
+			message.content.every((block) => block.type !== 'tool_result'))
+	);
+}
+
+/**
+ * Claude Code's notes where a live session has them: environment, model and date after the first prompt, and the new
+ * date after the first prompt of a later day. A resumed session without them gets them after its newest prompt instead,
+ * which changes the request from there on and loses the prompt cache.
+ */
+function placeNotes(
+	messages: readonly ConversationMessage[],
+	converted: readonly SessionMessage[],
+	notes: readonly Note[]
+): ImportAttachment[] {
+	const days = messages.flatMap((message) =>
+		message.role === 'user' ? [localDate(message.timestamp)] : []
+	);
+	const placed: ImportAttachment[] = [];
+	let prompts = 0;
+	let today: string | undefined;
+	converted.forEach((message, afterIndex) => {
+		if (!isPrompt(message)) return;
+		const date = days[prompts];
+		prompts += 1;
+		// Prompts in a row went out as one.
+		if (date === today || isPrompt(converted[afterIndex + 1])) return;
+		const added: Note[] = today
+			? [{ type: 'date', date, changed: true }]
+			: [...notes, { type: 'date', date }];
+		placed.push(...added.map((attachment) => ({ afterIndex, attachment })));
+		today = date;
+	});
+	return placed;
+}
+
+/** A tool result written exactly as a live session sends it, key order included: the prompt cache depends on it. */
+function liveToolResult({ tool_use_id, content, is_error }: ToolResultBlock): ToolResultBlock {
+	if (!is_error) return { tool_use_id, type: 'tool_result', content };
+	const [first, ...others] = content;
+	const text =
+		typeof first === 'object' && first.type === 'text' && others.length === 0
+			? first.text
+			: content;
+	return { type: 'tool_result', content: text, is_error, tool_use_id };
 }
 
 /** Write Pi's history as a Claude Code session that a query can resume. Returns the session id. */
@@ -157,8 +267,18 @@ export function importHistory(params: {
 		cwd: params.cwd,
 		model: params.modelId,
 	});
+	const converted = toSessionMessages(params.messages);
+	const notes = learnedNotes.get(notesKey(params.cwd, params.modelId));
 	// importMessages also repairs tool_use/tool_result pairing, so a turn cut off mid-tool still resumes.
-	session.importMessages(toSessionMessages(params.messages));
+	session.importMessages(converted, {
+		attachments: notes ? placeNotes(params.messages, converted, notes) : [],
+	});
+	for (const { message } of session.messages) {
+		if (typeof message.content === 'string') continue;
+		message.content = message.content.map((block) =>
+			block.type === 'tool_result' ? liveToolResult(block) : block
+		);
+	}
 	session.save();
 	return session.sessionId;
 }

@@ -13,7 +13,7 @@ import { readRequest } from './context.js';
 import { failedMessage } from './convert.js';
 import { ClaudeCodeSession, type SessionSettings } from './session.js';
 
-const VERSION = '0.1.0';
+const VERSION = '0.1.1';
 
 export interface ClaudeCodeApiOptions {
 	/** Path to the `claude` binary. Defaults to the one bundled with the Claude Agent SDK. */
