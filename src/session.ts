@@ -21,11 +21,18 @@ import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import {
 	type ConversationMessage,
 	digestMessage,
+	digestPlainData,
 	type Request,
 } from './context.js';
 import { AssistantBuilder, failedMessage, type StreamEvent } from './convert.js';
 import { claudeCodeEnv } from './env.js';
-import { importHistory, toolResultContent, userBlocks } from './history.js';
+import {
+	hasVisibleText,
+	importHistory,
+	learnNotes,
+	toolResultContent,
+	userBlocks,
+} from './history.js';
 import { Inbox } from './inbox.js';
 import {
 	createToolServer,
@@ -71,27 +78,32 @@ interface Turn {
 	closeAfter: boolean;
 }
 
+const CONFIG_DIR = 'config';
+
+/**
+ * Where every Claude Code process runs. Claude Code tells the model its working directory, so a private one would
+ * change the request on every resume. It stays empty: Claude Code's own tools are off.
+ */
+function workDir(settings: SessionSettings) {
+	return join(settings.tmpDir ?? tmpdir(), 'pdcc-work');
+}
+
 function errorText(error: unknown) {
 	return error instanceof Error ? error.message : String(error);
 }
 
 function toMcpResult(message: ToolResultMessage): CallToolResult {
-	const content = toolResultContent(message);
 	return {
 		isError: message.isError,
-		content:
-			typeof content === 'string'
-				? [{ type: 'text', text: content }]
-				: content.map((block) =>
-						block.type === 'text'
-							? { type: 'text' as const, text: block.text }
-							: {
-									type: 'image' as const,
-									data: block.source.type === 'base64' ? block.source.data : '',
-									mimeType:
-										block.source.type === 'base64' ? block.source.media_type : 'image/png',
-								}
-					),
+		content: toolResultContent(message).map((block) =>
+			block.type === 'text'
+				? { type: 'text' as const, text: block.text }
+				: {
+						type: 'image' as const,
+						data: block.source.type === 'base64' ? block.source.data : '',
+						mimeType: block.source.type === 'base64' ? block.source.media_type : 'image/png',
+					}
+		),
 	};
 }
 
@@ -132,6 +144,9 @@ export class ClaudeCodeSession {
 	#closed: Promise<void> | undefined;
 	#pump: Promise<void> | undefined;
 	#process: ChildProcess | undefined;
+	/** Fingerprint of what this process was set up with, which its notes are remembered under. */
+	#setup: string | undefined;
+	#learned = Promise.resolve(false);
 
 	private constructor(
 		private readonly model: Model<string>,
@@ -166,33 +181,40 @@ export class ClaudeCodeSession {
 		const prompts = conversation.slice(split) as UserMessage[];
 
 		const root = await mkdtemp(join(settings.tmpDir ?? tmpdir(), 'pdcc-'));
-		const configDir = join(root, 'config');
+		const configDir = join(root, CONFIG_DIR);
 		const home = join(root, 'home');
-		const cwd = join(root, 'work');
+		const cwd = workDir(settings);
 		await Promise.all([
 			mkdir(configDir, { recursive: true }),
 			mkdir(home, { recursive: true }),
 			mkdir(cwd, { recursive: true }),
 		]);
 		const session = new ClaudeCodeSession(model, settings, root, request.setupDigest);
+		const sharedEnv = {
+			env: params.env,
+			inheritEnv: settings.inheritEnv,
+			clientApp: settings.clientApp,
+		};
+		// All that can shape Claude Code's notes. The credential and private directories can't, and differ every time.
+		const setup = digestPlainData({
+			cwd,
+			model: model.id,
+			executable: settings.executable,
+			queryOptions: settings.queryOptions,
+			env: claudeCodeEnv({ ...sharedEnv, configDir: '', home: '' }),
+		});
+		session.#setup = setup;
 		try {
 			const resume =
 				history.length > 0
-					? importHistory({ messages: history, configDir, cwd, modelId: model.id })
+					? importHistory({ messages: history, configDir, cwd, modelId: model.id, setup })
 					: undefined;
 			session.synced.push(...history.map(digestMessage));
 			session.#start({
 				request,
 				resume,
 				cwd,
-				env: claudeCodeEnv({
-					credential: params.credential,
-					configDir,
-					home,
-					env: params.env,
-					inheritEnv: settings.inheritEnv,
-					clientApp: settings.clientApp,
-				}),
+				env: claudeCodeEnv({ ...sharedEnv, credential: params.credential, configDir, home }),
 				reasoning: params.reasoning,
 			});
 		} catch (error) {
@@ -349,9 +371,28 @@ export class ClaudeCodeSession {
 			this.#state = 'idle';
 			this.#resultsOwed += 1;
 		}
+		// Claude Code sends the whole conversation again to ask for text when an answer has none. Pi takes such an answer
+		// as it is, so the process is stopped before it asks; the next request resumes the conversation.
+		const silent = final.type === 'done' && final.reason === 'stop' && !hasVisibleText(message);
+		if (silent) this.#process?.kill('SIGKILL');
 		turn.stream.push(final);
 		turn.stream.end(message);
-		if (turn.closeAfter || final.type === 'error') this.close().catch(() => undefined);
+		if (turn.closeAfter || silent || final.type === 'error') {
+			this.close().catch(() => undefined);
+		} else {
+			this.#learnNotes().catch(() => undefined);
+		}
+	}
+
+	/** Remember this session's notes for the next resume with the same setup, once Claude Code has written them. */
+	#learnNotes() {
+		const setup = this.#setup;
+		if (setup !== undefined) {
+			this.#learned = this.#learned.then(
+				(learned) => learned || learnNotes(join(this.root, CONFIG_DIR), setup).catch(() => false)
+			);
+		}
+		return this.#learned;
 	}
 
 	#toolCall(toolUseId: string): Promise<CallToolResult> {
@@ -501,6 +542,7 @@ export class ClaudeCodeSession {
 			}
 			await this.#pump?.catch(() => undefined);
 			await this.#exit();
+			await this.#learnNotes();
 			await rm(this.root, { recursive: true, force: true }).catch(() => undefined);
 			this.settings.debug?.('claude-code: closed session');
 		})();

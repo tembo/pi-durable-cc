@@ -45,6 +45,22 @@ function stableJson(value: unknown): string {
 	return JSON.stringify(value) ?? 'null';
 }
 
+function isPlainData(value: unknown): boolean {
+	if (Array.isArray(value)) return value.every(isPlainData);
+	if (value !== null && typeof value === 'object') {
+		return (
+			Object.getPrototypeOf(value) === Object.prototype &&
+			Object.values(value).every(isPlainData)
+		);
+	}
+	return value == null || ['string', 'number', 'boolean'].includes(typeof value);
+}
+
+/** A fingerprint of plain data. Undefined when it holds anything else, such as a function: two of those can't be compared. */
+export function digestPlainData(value: unknown): string | undefined {
+	return isPlainData(value) ? sha256(stableJson(value)) : undefined;
+}
+
 function isConversationMessage(
 	message: Message
 ): message is ConversationMessage {
